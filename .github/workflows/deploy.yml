@@ -33,65 +33,37 @@ jobs:
             node --check "$f" || exit 1
           done
 
-      - name: Debug OIDC Subject
-        shell: bash
-        run: |
-          node <<'NODE'
-          async function main() {
-            const url = new URL(process.env.ACTIONS_ID_TOKEN_REQUEST_URL);
-            url.searchParams.set("audience", "sts.amazonaws.com");
-
-            const response = await fetch(url, {
-              headers: {
-                Authorization: "Bearer " + process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN
-              }
-            });
-
-            if (!response.ok) {
-              throw new Error("OIDC request failed: " + response.status);
-            }
-
-            const data = await response.json();
-
-            const claims = JSON.parse(
-              Buffer.from(data.value.split(".")[1], "base64url").toString()
-            );
-
-            console.log("OIDC Subject:", claims.sub);
-            console.log("Owner ID:", claims.repository_owner_id);
-            console.log("Repository ID:", claims.repository_id);
-            console.log("Audience:", claims.aud);
-            console.log("Repository:", claims.repository);
-            console.log("Branch:", claims.ref);
-          }
-
-          main().catch(e => {
-            console.error(e.message);
-            process.exit(1);
-          });
-          NODE
-
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION }}
           audience: sts.amazonaws.com
-          allowed-account-ids: "868859238853"
+          mask-aws-account-id: true
 
       - name: Verify AWS authentication
-        run: aws sts get-caller-identity
+        shell: bash
+        run: |
+          aws sts get-caller-identity > /dev/null
+          echo "AWS authentication successful."
 
       - name: Package and deploy
         shell: bash
         env:
-          BUCKET: ${{ vars.RELEASE_BUCKET }}
-          RECOVERY: ${{ vars.RECOVERY_BUCKET }}
-          EVIDENCE: ${{ vars.EVIDENCE_BUCKET }}
-          INSTANCE: ${{ vars.EC2_INSTANCE_ID }}
+          BUCKET: ${{ secrets.RELEASE_BUCKET }}
+          RECOVERY: ${{ secrets.RECOVERY_BUCKET }}
+          EVIDENCE: ${{ secrets.EVIDENCE_BUCKET }}
+          INSTANCE: ${{ secrets.EC2_INSTANCE_ID }}
 
         run: |
           set -euo pipefail
+
+          echo "Validating deployment configuration..."
+
+          : "${BUCKET:?Release bucket secret is missing}"
+          : "${RECOVERY:?Recovery bucket secret is missing}"
+          : "${EVIDENCE:?Evidence bucket secret is missing}"
+          : "${INSTANCE:?EC2 instance secret is missing}"
 
           echo "Creating application release..."
           (cd site && zip -r ../release.zip .)
@@ -102,10 +74,14 @@ jobs:
           echo "Package SHA256: $HASH"
 
           echo "Uploading application package..."
-          aws s3 cp release.zip "s3://$BUCKET/releases/$GITHUB_SHA.zip"
+          aws s3 cp release.zip \
+            "s3://$BUCKET/releases/$GITHUB_SHA.zip" \
+            --only-show-errors
 
           echo "Uploading deployment script..."
-          aws s3 cp deployment/deploy.ps1 "s3://$BUCKET/scripts/$GITHUB_SHA.ps1"
+          aws s3 cp deployment/deploy.ps1 \
+            "s3://$BUCKET/scripts/$GITHUB_SHA.ps1" \
+            --only-show-errors
 
           export HASH
 
@@ -120,7 +96,7 @@ jobs:
             --query Command.CommandId \
             --output text)
 
-          echo "SSM Command ID: $ID"
+          echo "SSM deployment command submitted."
 
           STATUS=Pending
 
@@ -144,23 +120,27 @@ jobs:
 
           echo "Final deployment status: $STATUS"
 
-          echo "SSM execution output:"
-          aws ssm get-command-invocation \
-            --command-id "$ID" \
-            --instance-id "$INSTANCE" \
-            --query '{Status:Status,ResponseCode:ResponseCode,Output:StandardOutputContent,Error:StandardErrorContent}' \
-            --output json || true
-
           printf 'commit=%s\nsha256=%s\nstatus=%s\ncommand=%s\n' \
             "$GITHUB_SHA" "$HASH" "$STATUS" "$ID" > manifest.txt
 
           echo "Uploading deployment evidence..."
-          aws s3 cp manifest.txt "s3://$EVIDENCE/runs/$GITHUB_SHA.txt"
+          aws s3 cp manifest.txt \
+            "s3://$EVIDENCE/runs/$GITHUB_SHA.txt" \
+            --only-show-errors
 
-          test "$STATUS" = Success
+          if [ "$STATUS" != "Success" ]; then
+            echo "::error::Deployment failed. Check AWS Systems Manager Run Command for detailed execution output."
+            exit 1
+          fi
 
           echo "Saving verified recovery package..."
-          aws s3 cp release.zip "s3://$RECOVERY/releases/$GITHUB_SHA.zip"
-          aws s3 cp manifest.txt "s3://$RECOVERY/releases/$GITHUB_SHA.txt"
+
+          aws s3 cp release.zip \
+            "s3://$RECOVERY/releases/$GITHUB_SHA.zip" \
+            --only-show-errors
+
+          aws s3 cp manifest.txt \
+            "s3://$RECOVERY/releases/$GITHUB_SHA.txt" \
+            --only-show-errors
 
           echo "SmartCart deployment completed successfully."
