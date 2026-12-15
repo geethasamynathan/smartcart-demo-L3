@@ -78,12 +78,29 @@ resource "aws_iam_openid_connect_provider" "github" {
 resource "aws_iam_role" "github" {
   count       = var.create_github_oidc ? 1 : 0
   name_prefix = "smartcart-github-"
-  assume_role_policy = jsonencode({ Version = "2012-10-17", Statement = [{
-    Effect    = "Allow", Principal = { Federated = aws_iam_openid_connect_provider.github[0].arn }, Action = "sts:AssumeRoleWithWebIdentity",
-    Condition = { StringEquals = 
-    { "token.actions.githubusercontent.com:aud" = "sts.amazonaws.com", 
-    "token.actions.githubusercontent.com:sub" = "repo:geethasamynathan@25630669/smartcart-demo-L3@1497316363:ref:refs/heads/main" } }
-  }] })
+
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+
+    Statement = [
+      {
+        Effect = "Allow"
+
+        Principal = {
+          Federated = aws_iam_openid_connect_provider.github[0].arn
+        }
+
+        Action = "sts:AssumeRoleWithWebIdentity"
+
+        Condition = {
+          StringEquals = {
+            "token.actions.githubusercontent.com:aud" = "sts.amazonaws.com"
+            "token.actions.githubusercontent.com:sub" = "repo:geethasamynathan@25630669/smartcart-demo-L3@1497316363:ref:refs/heads/main"
+          }
+        }
+      }
+    ]
+  })
 }
 resource "aws_iam_role_policy" "github" {
   count = var.create_github_oidc ? 1 : 0
