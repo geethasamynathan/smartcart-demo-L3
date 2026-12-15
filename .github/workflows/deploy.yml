@@ -1,0 +1,50 @@
+name: Deploy IIS
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+  id-token: write
+concurrency:
+  group: smartcart-iis
+  cancel-in-progress: false
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - shell: pwsh
+        run: ./tests/check.ps1
+      - run: for f in site/*.js; do node --check "$f" || exit 1; done
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - name: Package and deploy
+        env:
+          BUCKET: ${{ vars.RELEASE_BUCKET }}
+          RECOVERY: ${{ vars.RECOVERY_BUCKET }}
+          EVIDENCE: ${{ vars.EVIDENCE_BUCKET }}
+          INSTANCE: ${{ vars.EC2_INSTANCE_ID }}
+        run: |
+          set -euo pipefail
+          (cd site && zip -r ../release.zip .)
+          HASH=$(sha256sum release.zip | cut -d' ' -f1)
+          aws s3 cp release.zip "s3://$BUCKET/releases/$GITHUB_SHA.zip"
+          aws s3 cp deployment/deploy.ps1 "s3://$BUCKET/scripts/$GITHUB_SHA.ps1"
+          export HASH
+          node -e 'const {BUCKET,GITHUB_SHA,HASH}=process.env; const cmd=`$ErrorActionPreference="Stop"; Import-Module AWS.Tools.S3; Read-S3Object -BucketName "${BUCKET}" -Key "scripts/${GITHUB_SHA}.ps1" -File "C:/SmartCart/deploy.ps1"; & "C:/SmartCart/deploy.ps1" -Bucket "${BUCKET}" -Release "${GITHUB_SHA}" -ExpectedHash "${HASH}"`; require("fs").writeFileSync("params.json",JSON.stringify({commands:[cmd],executionTimeout:["600"]}))'
+          ID=$(aws ssm send-command --instance-ids "$INSTANCE" --document-name AWS-RunPowerShellScript --parameters file://params.json --query Command.CommandId --output text)
+          STATUS=Pending
+          for i in $(seq 1 65); do
+            STATUS=$(aws ssm get-command-invocation --command-id "$ID" --instance-id "$INSTANCE" --query Status --output text 2>/dev/null || true)
+            case "$STATUS" in Success|Failed|Cancelled|TimedOut) break;; esac
+            sleep 10
+          done
+          printf 'commit=%s\nsha256=%s\nstatus=%s\ncommand=%s\n' "$GITHUB_SHA" "$HASH" "$STATUS" "$ID" > manifest.txt
+          aws s3 cp manifest.txt "s3://$EVIDENCE/runs/$GITHUB_SHA.txt"
+          test "$STATUS" = Success
+          aws s3 cp release.zip "s3://$RECOVERY/releases/$GITHUB_SHA.zip"
+          aws s3 cp manifest.txt "s3://$RECOVERY/releases/$GITHUB_SHA.txt"
