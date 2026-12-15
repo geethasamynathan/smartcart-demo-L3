@@ -5,7 +5,7 @@ const $ = (id) => document.getElementById(id),
       currency: "INR",
     }).format(n);
 
-    const demoValue=;
+   
 function read(key, fallback) {
   try {
     const v = JSON.parse(localStorage.getItem(key));
