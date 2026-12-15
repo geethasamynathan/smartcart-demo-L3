@@ -1,50 +1,166 @@
+
 name: Deploy IIS
+
 on:
   push:
     branches: [main]
   workflow_dispatch:
+
 permissions:
   contents: read
   id-token: write
+
 concurrency:
   group: smartcart-iis
   cancel-in-progress: false
+
 jobs:
   deploy:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+
     steps:
-      - uses: actions/checkout@v4
-      - shell: pwsh
+      - name: Checkout source code
+        uses: actions/checkout@v4
+
+      - name: Validate frontend files
+        shell: pwsh
         run: ./tests/check.ps1
-      - run: for f in site/*.js; do node --check "$f" || exit 1; done
-      - uses: aws-actions/configure-aws-credentials@v4
+
+      - name: Validate JavaScript syntax
+        run: |
+          for f in site/*.js; do
+            node --check "$f" || exit 1
+          done
+
+      - name: Debug OIDC Subject
+        shell: bash
+        run: |
+          node <<'NODE'
+          async function main() {
+            const url = new URL(process.env.ACTIONS_ID_TOKEN_REQUEST_URL);
+            url.searchParams.set("audience", "sts.amazonaws.com");
+
+            const response = await fetch(url, {
+              headers: {
+                Authorization: "Bearer " + process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN
+              }
+            });
+
+            if (!response.ok) {
+              throw new Error("OIDC request failed: " + response.status);
+            }
+
+            const data = await response.json();
+
+            const claims = JSON.parse(
+              Buffer.from(data.value.split(".")[1], "base64url").toString()
+            );
+
+            console.log("OIDC Subject:", claims.sub);
+            console.log("Owner ID:", claims.repository_owner_id);
+            console.log("Repository ID:", claims.repository_id);
+            console.log("Audience:", claims.aud);
+            console.log("Repository:", claims.repository);
+            console.log("Branch:", claims.ref);
+          }
+
+          main().catch(e => {
+            console.error(e.message);
+            process.exit(1);
+          });
+          NODE
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ vars.AWS_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION }}
+          audience: sts.amazonaws.com
+          allowed-account-ids: "868859238853"
+
+      - name: Verify AWS authentication
+        run: aws sts get-caller-identity
+
       - name: Package and deploy
+        shell: bash
         env:
           BUCKET: ${{ vars.RELEASE_BUCKET }}
           RECOVERY: ${{ vars.RECOVERY_BUCKET }}
           EVIDENCE: ${{ vars.EVIDENCE_BUCKET }}
           INSTANCE: ${{ vars.EC2_INSTANCE_ID }}
+
         run: |
           set -euo pipefail
+
+          echo "Creating application release..."
           (cd site && zip -r ../release.zip .)
+
           HASH=$(sha256sum release.zip | cut -d' ' -f1)
+
+          echo "Release SHA: $GITHUB_SHA"
+          echo "Package SHA256: $HASH"
+
+          echo "Uploading application package..."
           aws s3 cp release.zip "s3://$BUCKET/releases/$GITHUB_SHA.zip"
+
+          echo "Uploading deployment script..."
           aws s3 cp deployment/deploy.ps1 "s3://$BUCKET/scripts/$GITHUB_SHA.ps1"
+
           export HASH
+
           node -e 'const {BUCKET,GITHUB_SHA,HASH}=process.env; const cmd=`$ErrorActionPreference="Stop"; Import-Module AWS.Tools.S3; Read-S3Object -BucketName "${BUCKET}" -Key "scripts/${GITHUB_SHA}.ps1" -File "C:/SmartCart/deploy.ps1"; & "C:/SmartCart/deploy.ps1" -Bucket "${BUCKET}" -Release "${GITHUB_SHA}" -ExpectedHash "${HASH}"`; require("fs").writeFileSync("params.json",JSON.stringify({commands:[cmd],executionTimeout:["600"]}))'
-          ID=$(aws ssm send-command --instance-ids "$INSTANCE" --document-name AWS-RunPowerShellScript --parameters file://params.json --query Command.CommandId --output text)
+
+          echo "Executing deployment through SSM..."
+
+          ID=$(aws ssm send-command \
+            --instance-ids "$INSTANCE" \
+            --document-name AWS-RunPowerShellScript \
+            --parameters file://params.json \
+            --query Command.CommandId \
+            --output text)
+
+          echo "SSM Command ID: $ID"
+
           STATUS=Pending
+
           for i in $(seq 1 65); do
-            STATUS=$(aws ssm get-command-invocation --command-id "$ID" --instance-id "$INSTANCE" --query Status --output text 2>/dev/null || true)
-            case "$STATUS" in Success|Failed|Cancelled|TimedOut) break;; esac
+            STATUS=$(aws ssm get-command-invocation \
+              --command-id "$ID" \
+              --instance-id "$INSTANCE" \
+              --query Status \
+              --output text 2>/dev/null || true)
+
+            echo "Attempt $i - Deployment status: $STATUS"
+
+            case "$STATUS" in
+              Success|Failed|Cancelled|TimedOut)
+                break
+                ;;
+            esac
+
             sleep 10
           done
-          printf 'commit=%s\nsha256=%s\nstatus=%s\ncommand=%s\n' "$GITHUB_SHA" "$HASH" "$STATUS" "$ID" > manifest.txt
+
+          echo "Final deployment status: $STATUS"
+
+          echo "SSM execution output:"
+          aws ssm get-command-invocation \
+            --command-id "$ID" \
+            --instance-id "$INSTANCE" \
+            --query '{Status:Status,ResponseCode:ResponseCode,Output:StandardOutputContent,Error:StandardErrorContent}' \
+            --output json || true
+
+          printf 'commit=%s\nsha256=%s\nstatus=%s\ncommand=%s\n' \
+            "$GITHUB_SHA" "$HASH" "$STATUS" "$ID" > manifest.txt
+
+          echo "Uploading deployment evidence..."
           aws s3 cp manifest.txt "s3://$EVIDENCE/runs/$GITHUB_SHA.txt"
+
           test "$STATUS" = Success
+
+          echo "Saving verified recovery package..."
           aws s3 cp release.zip "s3://$RECOVERY/releases/$GITHUB_SHA.zip"
           aws s3 cp manifest.txt "s3://$RECOVERY/releases/$GITHUB_SHA.txt"
+
+          echo "SmartCart deployment completed successfully."
